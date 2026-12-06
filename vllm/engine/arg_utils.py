@@ -849,6 +849,7 @@ class EngineArgs:
     stream_interval: int = SchedulerConfig.stream_interval
 
     kv_sharing_fast_prefill: bool = CacheConfig.kv_sharing_fast_prefill
+    compact_k_eq_v_kv_cache: bool = CacheConfig.compact_k_eq_v_kv_cache
     swa_bounded_replay: bool = CacheConfig.swa_bounded_replay
     optimization_level: OptimizationLevel = VllmConfig.optimization_level
     performance_mode: PerformanceMode = VllmConfig.performance_mode
@@ -1437,6 +1438,9 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
+        )
+        cache_group.add_argument(
+            "--compact-k-eq-v-kv-cache", **cache_kwargs["compact_k_eq_v_kv_cache"]
         )
         cache_group.add_argument(
             "--swa-bounded-replay", **cache_kwargs["swa_bounded_replay"]
@@ -2369,6 +2373,7 @@ class EngineArgs:
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
+            compact_k_eq_v_kv_cache=self.compact_k_eq_v_kv_cache,
             swa_bounded_replay=self.swa_bounded_replay,
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,

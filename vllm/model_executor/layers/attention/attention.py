@@ -54,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVQuantMode,
     get_kv_quant_mode,
 )
 
@@ -284,6 +285,7 @@ class Attention(nn.Module, AttentionLayerBase):
         attn_backend: type[AttentionBackend] | None = None,
         head_size_v: int | None = None,
         query_pre_quantized: bool = False,
+        kv_value_offset: int | None = None,
         **extra_impl_args,
     ) -> None:
         """The KV cache is stored inside this class and is accessed via
@@ -404,6 +406,33 @@ class Attention(nn.Module, AttentionLayerBase):
         self.use_alibi_sqrt = bool(use_alibi_sqrt)
         if backend_supports_alibi_sqrt:
             extra_impl_args["use_alibi_sqrt"] = self.use_alibi_sqrt
+        # A shared K/V row (see `AttentionBackend.supports_kv_value_offset`).
+        # Unsupported cases keep the dense layout; the model checks
+        # `self.kv_value_offset` to know which layout it must write.
+        self.kv_value_offset: int | None = None
+        if kv_value_offset is not None:
+            if not 0 < kv_value_offset <= self.head_size:
+                raise ValueError(
+                    f"kv_value_offset ({kv_value_offset}) must be in "
+                    f"(0, head_size={self.head_size}]."
+                )
+            reason = None
+            if sliding_window is not None or attn_type != AttentionType.DECODER:
+                reason = "only full decoder attention layers support it"
+            elif kv_sharing_target_layer_name is not None:
+                reason = "the layer reads the KV cache of another layer"
+            elif get_kv_quant_mode(kv_cache_dtype) != KVQuantMode.NONE:
+                reason = f"kv_cache_dtype={kv_cache_dtype} is quantized"
+            elif not self.attn_backend.supports_kv_value_offset():
+                reason = f"backend {self.attn_backend.get_name()} does not support it"
+            if reason is None:
+                self.kv_value_offset = kv_value_offset
+                extra_impl_args["kv_value_offset"] = kv_value_offset
+            else:
+                logger.warning_once(
+                    "kv_value_offset is ignored, the dense K/V layout is kept: %s.",
+                    reason,
+                )
         # prefix caching + batch invariance is currently not supported for
         # FLASHINFER and TRITON_MLA.
         if (
@@ -747,6 +776,13 @@ class Attention(nn.Module, AttentionLayerBase):
                 spec, sliding_window=self.sliding_window
             )
         else:
+            state_content_bytes = None
+            if self.kv_value_offset is not None:
+                # One shared row: K is values [0, head_size), V is values
+                # [kv_value_offset, kv_value_offset + head_size_v).
+                state_content_bytes = (
+                    self.kv_value_offset + self.head_size_v
+                ) * self.kv_cache_torch_dtype.itemsize
             spec = AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -754,6 +790,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
+                state_content_bytes=state_content_bytes,
             )
             return FullAttentionManager.layer_config(spec)
 

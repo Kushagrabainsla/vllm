@@ -373,6 +373,22 @@ class CacheConfig:
     batches without LoRA requests can still use fast prefill.
     """
 
+    compact_k_eq_v_kv_cache: bool = False
+    """Store the KV cache of K=V global attention layers (Gemma 4) once.
+
+    These layers reuse the key projection as the value, and RoPE rotates only
+    part of each head. The cache then stores one row of `[K_rot | V_unrot |
+    V_rot]` per KV head and token (640 values for a head of 512) in place of a
+    full key and a full value (1,024 values). The attention kernel reads the
+    key and the value as two views of that row. Needs a backend that supports
+    it (Triton) and an unquantized KV cache; other layers are not changed.
+    Outputs can differ from the dense cache by rounding, because the query
+    takes the k_norm weight of the unrotated dims. The global layers get a
+    larger block (192 tokens next to 64 for Gemma 4 31B), so prefix-cache hits
+    are coarser. With one replicated global KV head (TP 8 on 31B) there is no
+    memory saving.
+    """
+
     swa_bounded_replay: bool = True
     """Keep the sliding-window KV of models that support it (DeepSeek-V4.1)
     out of prefix caching and rebuild it after a prefix hit by recomputing the

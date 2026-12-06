@@ -188,6 +188,17 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_kv_value_offset(cls) -> bool:
+        """Whether the backend can read V from a shifted view of the K row.
+
+        With `kv_value_offset = o`, one row of `o + head_size_v` values per KV
+        head and token holds both caches: K is values `[0, head_size)` and V
+        is values `[o, o + head_size_v)`. The two views overlap when
+        `o < head_size`; the model must write equal values to the overlap.
+        """
+        return False
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         return False
 

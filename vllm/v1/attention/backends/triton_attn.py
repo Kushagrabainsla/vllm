@@ -407,6 +407,11 @@ class TritonAttentionBackend(AttentionBackend):
         )
 
     @classmethod
+    def supports_kv_value_offset(cls) -> bool:
+        # Subclasses may assume dense rows (e.g. ROCm RDNA).
+        return cls is TritonAttentionBackend
+
+    @classmethod
     def supports_alibi_sqrt(cls) -> bool:
         return True
 
@@ -504,9 +509,12 @@ class TritonAttentionImpl(AttentionImpl):
         sinks: torch.Tensor | None = None,
         use_alibi_sqrt: bool = False,
         chunk_lookback: int = -1,
+        kv_value_offset: int | None = None,
     ) -> None:
         self.num_heads = num_heads
         self.head_size = head_size
+        # Shared K/V row: V is values [kv_value_offset, +head_size) of the row.
+        self.kv_value_offset = kv_value_offset
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         if alibi_slopes is not None:
@@ -679,8 +687,7 @@ class TritonAttentionImpl(AttentionImpl):
         # FP8 per-tensor / auto path (original flow).
         else:
             kv_cache = kv_cache.transpose(1, 2)
-            hs = self.head_size
-            key_cache, value_cache = kv_cache.split(hs, dim=-1)
+            key_cache, value_cache = self._key_value_views(kv_cache)
             if (
                 is_quantized_kv_cache(self.kv_cache_dtype)
                 and key_cache.dtype != self.fp8_dtype
@@ -760,6 +767,23 @@ class TritonAttentionImpl(AttentionImpl):
         )
 
         return output
+
+    def _key_value_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V views of a `(B, N, H, C)` cache.
+
+        Dense rows are `[K | V]`. A shared row (`kv_value_offset` set) has
+        `C = kv_value_offset + head_size`: K is values `[0, head_size)` and V
+        is values `[kv_value_offset, C)`. Both are strided views, which the
+        Triton read and write kernels accept with their own strides.
+        """
+        if self.kv_value_offset is None:
+            return kv_cache.split(self.head_size, dim=-1)
+        return (
+            kv_cache.narrow(-1, 0, self.head_size),
+            kv_cache.narrow(-1, self.kv_value_offset, self.head_size),
+        )
 
     def _pth_key_value_caches(
         self, kv_cache: torch.Tensor
@@ -853,8 +877,8 @@ class TritonAttentionImpl(AttentionImpl):
             )
             return
         # For decoder and cross-attention, use KV cache as before.
-        # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        # (B, H, N, C) -> ((B, N, H, hs), (B, N, H, hs))
+        key_cache, value_cache = self._key_value_views(kv_cache.transpose(1, 2))
         if is_quantized_kv_cache(self.kv_cache_dtype):
             key_cache = key_cache.view(self.fp8_dtype)
             value_cache = value_cache.view(self.fp8_dtype)
@@ -872,7 +896,7 @@ class TritonAttentionImpl(AttentionImpl):
         )
 
     def fused_rope_kvcache_supported(self):
-        if self._is_per_token_head_quant:
+        if self._is_per_token_head_quant or self.kv_value_offset is not None:
             return False
         return rocm_aiter_ops.is_enabled()
 

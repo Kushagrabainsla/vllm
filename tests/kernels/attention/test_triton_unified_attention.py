@@ -18,6 +18,9 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
     softmax_step,
     split_k_segment_layout,
 )
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
     reduce_segments,
@@ -1513,3 +1516,94 @@ def test_triton_unified_attn_window_aware_segments(
             sliding_window=sliding_window,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("seq_threshold_3D", SEQ_THRESHOLD_3D_VALUES)
+@torch.inference_mode()
+def test_triton_unified_attn_shared_kv_row(seq_threshold_3D: int) -> None:
+    """A shared K/V row (`kv_value_offset`, the compact Gemma 4 K=V cache):
+    one row of 640 values per KV head and token, K = values [0, 512) and
+    V = values [128, 640). The write kernel fills the row through the two
+    overlapping views, and the read kernel over the views gives the same
+    output as over dense copies of K and V."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    head, offset, block_size, num_blocks = 512, 128, 192, 64
+    num_query_heads, num_kv_heads = 8, 2
+    seq_lens = [(1, 1328), (5, 18), (129, 463)]
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [k for _, k in seq_lens]
+    num_tokens = sum(kv_lens)
+
+    # Logical (B, H, N, C) pages, read as (B, N, H, C) like the backend does.
+    row = torch.zeros(num_blocks, num_kv_heads, block_size, offset + head)
+    row = row.to(torch.bfloat16).transpose(1, 2)
+    key_cache = row.narrow(-1, 0, head)
+    value_cache = row.narrow(-1, offset, head)
+
+    # key = [K_rot | V_unrot], value = [V_unrot | V_rot]: equal on the overlap.
+    shared = torch.randn(num_tokens, num_kv_heads, head - offset)
+    key = torch.cat([torch.randn(num_tokens, num_kv_heads, offset), shared], -1)
+    value = torch.cat([shared, torch.randn(num_tokens, num_kv_heads, offset)], -1)
+    key, value = key.to(torch.bfloat16), value.to(torch.bfloat16)
+    max_blocks = (max(kv_lens) + block_size - 1) // block_size
+    block_tables = torch.randperm(num_blocks, dtype=torch.int32)[
+        : len(seq_lens) * max_blocks
+    ].view(len(seq_lens), max_blocks)
+    slots = torch.cat(
+        [
+            block_tables[i, torch.arange(n) // block_size] * block_size
+            + torch.arange(n) % block_size
+            for i, n in enumerate(kv_lens)
+        ]
+    ).to(torch.int64)
+    one = torch.tensor(1.0, dtype=torch.float32)
+    triton_reshape_and_cache_flash(
+        key, value, key_cache, value_cache, slots, "auto", one, one
+    )
+    flat = row.reshape(-1, num_kv_heads, offset + head)[slots]
+    torch.testing.assert_close(flat[..., :head], key, rtol=0, atol=0)
+    torch.testing.assert_close(flat[..., offset:], value, rtol=0, atol=0)
+
+    query = torch.randn(sum(query_lens), num_query_heads, head, dtype=torch.bfloat16)
+    cu_query_lens = torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    max_query_len = max(query_lens)
+    rows = seq_threshold_3D * (
+        max_query_len if max_query_len <= MAX_3D_QUERY_LEN else 1
+    )
+
+    def run(k, v):
+        out = torch.empty_like(query)
+        unified_attention(
+            q=query,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=cu_query_lens,
+            seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
+            max_seqlen_q=max(query_lens),
+            max_seqlen_k=max(kv_lens),
+            softmax_scale=1.0,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=block_tables,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            seq_threshold_3D=seq_threshold_3D,
+            num_par_softmax_segments=16,
+            softmax_segm_output=torch.empty(
+                (rows, num_query_heads, 16, head), dtype=torch.float32
+            ),
+            softmax_segm_max=torch.empty((rows, num_query_heads, 16)),
+            softmax_segm_expsum=torch.empty((rows, num_query_heads, 16)),
+            kv_quant_mode=KVQuantMode.NONE,
+        )
+        return out
+
+    got = run(key_cache, value_cache)
+    want = run(key_cache.contiguous(), value_cache.contiguous())
+    torch.testing.assert_close(got, want, rtol=0, atol=0)

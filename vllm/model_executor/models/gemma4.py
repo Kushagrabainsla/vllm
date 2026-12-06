@@ -29,7 +29,7 @@ from torch import nn
 
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -37,6 +37,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -72,7 +73,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
 from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, is_quantized_kv_cache
 
 from .interfaces import (
     EagleModelMixin,
@@ -451,6 +453,143 @@ def _forward_with_kv_reader(
     )
 
 
+logger = init_logger(__name__)
+
+
+def compact_k_eq_v_dims(
+    head_size: int, rope_angles: int
+) -> tuple[list[int], list[int]]:
+    """The rotated and the unrotated dims of a head with neox-style partial
+    RoPE: dim `i` pairs with dim `i + head_size // 2`, and the first
+    `rope_angles` pairs of each half rotate (`Gemma4RotaryEmbedding`)."""
+    half = head_size // 2
+    rot = list(range(rope_angles)) + list(range(half, half + rope_angles))
+    rot_set = set(rot)
+    return rot, [d for d in range(head_size) if d not in rot_set]
+
+
+def compact_k_eq_v_indices(
+    head_size: int, rope_angles: int, device: torch.device | None = None
+) -> dict[str, torch.Tensor]:
+    """Index tensors of the compact row `[K_rot | V_unrot | V_rot]`.
+
+    `rot` and `unrot` are the dims of each part. `v_order` (`unrot + rot`) is
+    the dim order of the V view, and `out_order` is its inverse.
+    """
+    rot, unrot = compact_k_eq_v_dims(head_size, rope_angles)
+    v_order = unrot + rot
+    out_order = [0] * head_size
+    for pos, dim in enumerate(v_order):
+        out_order[dim] = pos
+    return {
+        name: torch.tensor(index, device=device)
+        for name, index in (
+            ("rot", rot),
+            ("unrot", unrot),
+            ("v_order", v_order),
+            ("out_order", out_order),
+        )
+    }
+
+
+def compact_k_eq_v_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    rot: torch.Tensor,
+    unrot: torch.Tensor,
+    v_order: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The query, key and value that attention gets with the compact row.
+
+    Inputs are `[..., head_size]` after the norms and RoPE, with
+    `k = k_norm_weight * v` on the unrotated dims. The key `[K_rot | V_unrot]`
+    and the value `[V_unrot | V_rot]` hold the same V_unrot, so both cache
+    writes store equal values in the shared part of the row. The query moves
+    to the K-view order and takes the weight, because
+    `dot(q_u, w * v_u) = dot(q_u * w, v_u)`.
+    """
+    acc_dtype = torch.promote_types(q.dtype, torch.float32)
+    w_unrot = k_norm_weight.index_select(0, unrot).to(acc_dtype)
+    q_unrot = (q.index_select(-1, unrot).to(acc_dtype) * w_unrot).to(q.dtype)
+    q = torch.cat([q.index_select(-1, rot), q_unrot], dim=-1)
+    k = torch.cat([k.index_select(-1, rot), v.index_select(-1, unrot)], dim=-1)
+    return q, k, v.index_select(-1, v_order)
+
+
+def compact_k_eq_v_page_plan(
+    compact_bytes_per_token: int,
+    sliding_page_bytes: int,
+    sliding_block_size: int,
+) -> tuple[int, int | None]:
+    """The block size and the padded page of a compact K=V layer.
+
+    The block is the largest multiple of the sliding block whose page fits in
+    the sliding page; the page is then padded to the sliding page, so that
+    `unify_kv_cache_spec_page_size` keeps the block. Without this, the compact
+    page (which does not divide the sliding page) is padded to the sliding
+    page at the default block, and the layer uses more memory than the dense
+    cache. Returns `(sliding_block_size, None)` if no such block exists.
+    """
+    blocks = sliding_page_bytes // (compact_bytes_per_token * sliding_block_size)
+    if blocks == 0:
+        return sliding_block_size, None
+    block_size = blocks * sliding_block_size
+    page = block_size * compact_bytes_per_token
+    return block_size, None if page == sliding_page_bytes else sliding_page_bytes
+
+
+class Gemma4CompactKEqVAttention(Attention):
+    """A full-attention layer that stores its K=V cache as one shared row.
+
+    `Gemma4Attention` writes `[K_rot | V_unrot]` as the key and
+    `[V_unrot | V_rot]` as the value; the backend reads both as views of one
+    row of `kv_value_offset + head_size` values. This class only adds the
+    page plan of `compact_k_eq_v_page_plan`.
+    """
+
+    def __init__(self, *args, sliding_kv_values_per_token: int, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.sliding_kv_values_per_token = sliding_kv_values_per_token
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        if layer_config is None or self.kv_value_offset is None:
+            return layer_config
+        spec = layer_config.spec
+        # The sliding layers take the primary block size when the backend
+        # supports it (`Attention.get_kv_cache_config`), and the same
+        # unquantized KV dtype (the compact row needs one).
+        sliding_bytes_per_token = (
+            self.sliding_kv_values_per_token * self.kv_cache_torch_dtype.itemsize
+        )
+        block_size, page_size_padded = compact_k_eq_v_page_plan(
+            compact_bytes_per_token=spec.page_size_bytes // spec.block_size,
+            sliding_page_bytes=sliding_bytes_per_token * spec.block_size,
+            sliding_block_size=spec.block_size,
+        )
+        return FullAttentionManager.layer_config(
+            replace(spec, block_size=block_size, page_size_padded=page_size_padded)
+        )
+
+
+def _compact_k_eq_v_refusal(vllm_config: VllmConfig, config) -> str | None:
+    """Why the model cannot use the compact K=V cache, or None."""
+    if getattr(config, "num_kv_shared_layers", 0) > 0:
+        return "KV-shared layers read the cache of another layer"
+    cache_config = vllm_config.cache_config
+    if cache_config.kv_sharing_fast_prefill:
+        return "--kv-sharing-fast-prefill writes the cache without attention"
+    if cache_config.kv_cache_dtype_skip_layers:
+        return "--kv-cache-dtype-skip-layers changes the sliding page"
+    if vllm_config.speculative_config is not None:
+        return "a draft model can read the target KV cache"
+    if vllm_config.kv_transfer_config is not None:
+        return "KV connectors assume a dense K/V row"
+    return None
+
+
 class Gemma4Attention(nn.Module):
     def __init__(
         self,
@@ -590,7 +729,44 @@ class Gemma4Attention(nn.Module):
             is_neox_style=True,
         )
 
-        self.attn = Attention(
+        # Compact K=V cache (`--compact-k-eq-v-kv-cache`): one row of
+        # [K_rot | V_unrot | V_rot] per KV head and token. On the unrotated
+        # dims K equals k_norm.weight * V, so the cache keeps V there and the
+        # query takes the weight.
+        attn_cls: type[Attention] = Attention
+        compact_kwargs: dict = {}
+        self.compact_rope_angles = 0
+        compact_flag = cache_config is not None and cache_config.compact_k_eq_v_kv_cache
+        if compact_flag and not attention_k_eq_v:
+            logger.warning_once(
+                "--compact-k-eq-v-kv-cache has no effect: the model has no "
+                "K=V attention layers."
+            )
+        if compact_flag and attention_k_eq_v and not self.is_sliding:
+            vllm_config = get_current_vllm_config()
+            refusal = _compact_k_eq_v_refusal(vllm_config, config)
+            if refusal is not None:
+                raise ValueError(f"--compact-k-eq-v-kv-cache: {refusal}.")
+            rope_angles = getattr(self.rotary_emb, "rope_angles", 0)
+            if not 0 < rope_angles < self.head_dim // 2:
+                raise ValueError(
+                    "--compact-k-eq-v-kv-cache needs partial RoPE on the K=V "
+                    f"layers (rotated pairs: {rope_angles} of {self.head_dim // 2})."
+                )
+            sliding_idx = config.layer_types.index("sliding_attention")
+            sliding_config = config.per_layer_config[sliding_idx]
+            sliding_kv_heads = max(1, sliding_config.num_key_value_heads // tp_size)
+            self.compact_rope_angles = rope_angles
+            attn_cls = Gemma4CompactKEqVAttention
+            compact_kwargs = dict(
+                # The row starts with the 2 * rope_angles rotated key dims.
+                kv_value_offset=2 * rope_angles,
+                sliding_kv_values_per_token=(
+                    sliding_kv_heads * 2 * sliding_config.head_dim
+                ),
+            )
+
+        self.attn = attn_cls(
             self.num_heads,
             self.head_dim,
             self.scaling,
@@ -608,8 +784,36 @@ class Gemma4Attention(nn.Module):
             # per-query here.
             mm_prefix_clamp_sliding_window=self.is_sliding,
             prefix=f"{prefix}.attn",
+            **compact_kwargs,
         )
+        if self.uses_compact_k_eq_v:
+            for name, index in compact_k_eq_v_indices(
+                self.head_dim, self.compact_rope_angles
+            ).items():
+                self.register_buffer(f"_compact_{name}", index, persistent=False)
         self.fast_prefill_reader_layer_name: str | None = None
+
+    @property
+    def uses_compact_k_eq_v(self) -> bool:
+        return self.compact_rope_angles > 0 and self.attn.kv_value_offset is not None
+
+    def _compact_attention(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        """Attention over the compact K=V cache; output in the model order."""
+        num_tokens = q.shape[0]
+        q, k, v = compact_k_eq_v_qkv(
+            q.view(num_tokens, self.num_heads, self.head_dim),
+            k.view(num_tokens, self.num_kv_heads, self.head_dim),
+            v.view(num_tokens, self.num_kv_heads, self.head_dim),
+            self.k_norm.weight,
+            self._compact_rot,
+            self._compact_unrot,
+            self._compact_v_order,
+        )
+        out = self.attn(q.flatten(1), k.flatten(1), v.flatten(1))
+        out = out.view(num_tokens, self.num_heads, self.head_dim)
+        return out.index_select(-1, self._compact_out_order).flatten(1)
 
     def forward_kv_only(
         self,
@@ -680,7 +884,10 @@ class Gemma4Attention(nn.Module):
             v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
             v = self.v_norm(v)
             v = v.flatten(-2, -1)
-            attn_output = self.attn(q, k, v)
+            if self.uses_compact_k_eq_v:
+                attn_output = self._compact_attention(q, k, v)
+            else:
+                attn_output = self.attn(q, k, v)
 
         output, _ = self.o_proj(attn_output)
 
