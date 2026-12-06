@@ -1518,19 +1518,27 @@ def test_triton_unified_attn_window_aware_segments(
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("seq_threshold_3D", SEQ_THRESHOLD_3D_VALUES)
+@pytest.mark.parametrize(
+    ("seq_lens", "seq_threshold_3D", "want_3d"),
+    [
+        ([(1, 1328), (5, 18), (129, 463)], 0, False),
+        ([(1, 1328), (1, 37), (1, 2011)], 0, False),
+        ([(1, 1328), (1, 37), (1, 2011)], 8, True),
+    ],
+)
 @torch.inference_mode()
-def test_triton_unified_attn_shared_kv_row(seq_threshold_3D: int) -> None:
+def test_triton_unified_attn_shared_kv_row(
+    monkeypatch, seq_lens: list[tuple[int, int]], seq_threshold_3D: int, want_3d: bool
+) -> None:
     """A shared K/V row (`kv_value_offset`, the compact Gemma 4 K=V cache):
     one row of 640 values per KV head and token, K = values [0, 512) and
     V = values [128, 640). The write kernel fills the row through the two
-    overlapping views, and the read kernel over the views gives the same
-    output as over dense copies of K and V."""
+    overlapping views, and the 2D and 3D read kernels over the views match
+    the reference attention over dense copies of K and V."""
     torch.set_default_device(DEVICE_TYPE)
     set_random_seed(0)
     head, offset, block_size, num_blocks = 512, 128, 192, 64
     num_query_heads, num_kv_heads = 8, 2
-    seq_lens = [(1, 1328), (5, 18), (129, 463)]
     query_lens = [q for q, _ in seq_lens]
     kv_lens = [k for _, k in seq_lens]
     num_tokens = sum(kv_lens)
@@ -1585,7 +1593,7 @@ def test_triton_unified_attn_shared_kv_row(seq_threshold_3D: int) -> None:
             seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
             max_seqlen_q=max(query_lens),
             max_seqlen_k=max(kv_lens),
-            softmax_scale=1.0,
+            softmax_scale=head**-0.5,
             causal=True,
             window_size=(-1, -1),
             block_table=block_tables,
@@ -1604,6 +1612,16 @@ def test_triton_unified_attn_shared_kv_row(seq_threshold_3D: int) -> None:
         )
         return out
 
+    grids = _spy_reduce_segments(monkeypatch)
     got = run(key_cache, value_cache)
-    want = run(key_cache.contiguous(), value_cache.contiguous())
-    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert bool(grids) == want_3d
+    want = ref_paged_attn(
+        query=query,
+        key_cache=key_cache.contiguous(),
+        value_cache=value_cache.contiguous(),
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=head**-0.5,
+    )
+    torch.testing.assert_close(got, want, atol=1.5e-2, rtol=1e-2)

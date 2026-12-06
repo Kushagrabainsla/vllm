@@ -411,10 +411,14 @@ class Attention(nn.Module, AttentionLayerBase):
         # `self.kv_value_offset` to know which layout it must write.
         self.kv_value_offset: int | None = None
         if kv_value_offset is not None:
-            if not 0 < kv_value_offset <= self.head_size:
+            if (
+                not 0 < kv_value_offset <= self.head_size
+                or self.head_size_v != self.head_size
+            ):
                 raise ValueError(
                     f"kv_value_offset ({kv_value_offset}) must be in "
-                    f"(0, head_size={self.head_size}]."
+                    f"(0, head_size={self.head_size}], with head_size_v "
+                    f"({self.head_size_v}) equal to head_size."
                 )
             reason = None
             if sliding_window is not None or attn_type != AttentionType.DECODER:
@@ -430,7 +434,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 extra_impl_args["kv_value_offset"] = kv_value_offset
             else:
                 logger.warning_once(
-                    "kv_value_offset is ignored, the dense K/V layout is kept: %s.",
+                    "The shared K/V row (e.g. --compact-k-eq-v-kv-cache) is not "
+                    "used, the dense K/V cache is kept: %s.",
                     reason,
                 )
         # prefix caching + batch invariance is currently not supported for
